@@ -7,10 +7,10 @@
 | winget | Installed if missing | Installed if missing |
 | Apps (Chrome, PDF-XChange Editor, VLC, 7-Zip) | Installed if missing | Installed if missing, **otherwise updated to the latest version** |
 | Microsoft 365 Apps | Installed if missing | Installed if missing, otherwise an Office update is started |
-| KONICA MINOLTA printer | Added if missing | Added if missing |
 | Windows LAPS | Set up (Entra-joined, Win 11 24H2+) | Set up (Entra-joined, Win 11 24H2+) |
-| Delete all users | — | **Yes** |
-| Sysprep | — | **OOBE, no generalize, then shut down** |
+| Sysprep | — | **OOBE, no generalize** |
+| Delete all users | — | **Yes, only if Sysprep succeeded** |
+| Shut down | — | **Yes** |
 
 You can run it again as often as you like. Anything already installed is skipped.
 
@@ -18,7 +18,6 @@ You can run it again as often as you like. Anything already installed is skipped
 
 - Windows 10 or Windows 11, with an internet connection
 - An **Administrator** PowerShell window, opened in a remote desktop session (AnyDesk, TeamViewer, etc.) because the script asks questions you need to answer
-- The printer driver zip uploaded to this repo (see [Printer driver setup](#printer-driver-setup))
 
 ## How to run
 
@@ -40,10 +39,17 @@ You can run it again as often as you like. Anything already installed is skipped
 
 ### Scenario 2: what you'll be asked
 
-Right after you choose **2**, the script lists every local account and user profile it's going to delete, including the account you're signed in with. Then it asks you to type `yes`.
+1. **Restart check.** If Windows updates are waiting for a restart, Sysprep would fail. The script tells you this and offers to restart. Reconnect after the restart and run the script again.
+2. **Confirmation.** The script lists every local account and user profile it will delete if Sysprep succeeds, including the account you're signed in with. Type `yes` to go ahead. Anything else, or just pressing Enter, stops the script with nothing changed.
 
-- **`yes`**: everything else runs without any more questions. It installs and updates the apps, adds the printer, deletes the users, runs Sysprep and shuts the PC down. You don't need to stay at the screen.
-- **anything else, or just Enter**: the script stops and nothing is changed.
+After you type `yes`, the rest runs on its own, in this order:
+
+1. Apps, Office and LAPS.
+2. **Sysprep** (OOBE, no generalize). It prepares the PC to start at the Windows setup screens, but doesn't shut it down yet.
+3. **Delete users.** This only happens if Sysprep succeeded. If Sysprep fails, the script stops here and **no accounts are deleted**.
+4. **Shut down.**
+
+There's one exception to "runs on its own". Just before Sysprep, the script checks again whether Windows is waiting for a restart. If it is, it stops there and offers to restart.
 
 ### What gets deleted in scenario 2
 
@@ -56,38 +62,41 @@ What's kept:
 
 Your own profile folder can't be deleted while you're signed in. The script leaves a one-time startup task, `SetupProfileCleanup`, that removes it the next time the PC starts and then deletes itself.
 
-After Sysprep, the PC starts at the Windows setup screens (region, keyboard, account), so the next user can set it up themselves. The apps and printer stay installed.
+After Sysprep, the PC starts at the Windows setup screens (region, keyboard, account), so the next user can set it up themselves. The apps stay installed.
 
-## Printer driver setup
+### How the script makes Sysprep more reliable
 
-Windows doesn't include the KONICA MINOLTA driver, so the script downloads it from this repo. You only need to do this once:
+Just before running Sysprep, the script:
+- **Stops Windows Update for now**, so it can't start installing something in the background before Sysprep runs. It comes back when the PC next starts.
+- **Stops if Windows is waiting for a restart** for updates.
+- **Fixes the "reserved storage" error.** It clears the Windows setting behind Sysprep error `0x800F0975` ("Audit mode cannot be turned on if reserved storage is in use").
 
-1. Download **KONICA MINOLTA Universal Printer Driver (PCL)** for Windows x64 from the Konica Minolta website and extract it.
-2. Find the folder that contains the driver's `.inf` file. Zip the **contents** of that folder, so the `.inf` ends up at or near the top of the zip.
-3. Upload the zip to this repo as `drivers/KONICA_MINOLTA_Universal_PCL.zip`.
-4. Open the `.inf` in Notepad and check the model name. It should be `KONICA MINOLTA Universal PCL`. If it's different, change `$driverName` near the top of the script to match exactly.
+After Sysprep, the script checks whether it worked before deleting anyone. See [If Sysprep fails](#if-sysprep-fails).
 
-The printer is set up to match the current office setup:
+## If Sysprep fails
 
-| Setting | Value |
+**No user accounts are deleted**, and the PC doesn't shut down. The script shows the last errors from Sysprep's log. Fix the cause (a restart often helps), then run the script again and choose 2.
+
+Sysprep's full log is `C:\Windows\System32\Sysprep\Panther\setupact.log`, and the errors are in `setuperr.log` in the same folder. Common causes:
+
+| Error in the log | Fix |
 |---|---|
-| Printer name | `KONICA MINOLTA bizhub C308 PCL (192.168.0.50) UPD` |
-| Driver | `KONICA MINOLTA Universal PCL` |
-| Port | `IP_192.168.0.50`, Standard TCP/IP, RAW, port 9100 |
-| SNMP | Enabled, community `public`, device index 1 |
+| `Audit mode cannot be turned on if reserved storage is in use` (`0x800F0975`) | The script normally fixes this itself. If you still see it, restart and run the script again. |
+| `BitLocker` | Turn off BitLocker on drive C:, wait for it to finish decrypting, then run the script again. |
 
-The printer is treated as already installed if either a printer with that name exists, or any printer already uses a port pointing at 192.168.0.50.
+### If an account can't be deleted
 
-## Changing settings
+Sysprep has already succeeded at this point, so the PC will still start at the setup screens. The script **doesn't shut down**, so you can see what went wrong. Delete the account in **Computer Management → Local Users and Groups**, then shut down with `Stop-Computer -Force`.
 
-Everything you might need to change is in the `# --- Settings ---` block at the top of the script:
+## Changing the app list
 
-| Setting | What it is |
-|---|---|
-| `$repo` | Base URL of this repo, used to download the driver zip. Replace `<user>/<repo>`. |
-| `$apps` | winget package IDs to install. Run `winget search <name>` to find one. |
-| `$printerName`, `$printerIP` | Printer name and IP address |
-| `$driverName`, `$driverZip` | Driver model name (must match the `.inf`) and where the zip is |
+Edit the `$apps` line in the `# --- Settings ---` block at the top of the script, using winget package IDs:
+
+```powershell
+$apps = 'Google.Chrome', 'TrackerSoftware.PDF-XChangeEditor', 'VideoLAN.VLC', '7zip.7zip'
+```
+
+To find an app's ID, run `winget search <name>`. The step count and progress bar adjust automatically.
 
 ## Getting the LAPS password
 
@@ -97,10 +106,8 @@ To sign in with it on the PC, choose **Other user** on the sign-in screen and ty
 
 ## Things to know
 
-- **Make sure there's a way back in.** In scenario 2, if Sysprep fails after the users are deleted, the PC may be left with only `lapsadmin`, and only if LAPS is set up. Watch the output before you disconnect.
-- **If Sysprep fails**, check `C:\Windows\System32\Sysprep\Panther\setupact.log`. A common cause is BitLocker being turned on for drive C:.
 - **Entra-joined PCs stay joined.** Sysprep without generalize doesn't remove the PC from Microsoft Entra ID or Intune. Remove it there first if it's going to someone in a different setup.
-- **App failures don't stop the script.** If one app fails to install or update, the script carries on. Check the output.
+- **App failures don't stop the script.** If one app fails to install or update, the script shows a warning and carries on. Check the output.
 - **Office updates finish in the background.** In scenario 2, the Office update starts, and if the PC shuts down before it's done, it picks up again after the next start.
 - **Running from GitHub.** `irm | iex` runs whatever is in the repo at that moment. Only people you trust should be able to push to it.
 

@@ -1,18 +1,13 @@
 # Initial system setup. From an Administrator PowerShell:
 #   irm https://raw.githubusercontent.com/<user>/<repo>/main/install_app.ps1 | iex
-# Asks which scenario first: 1 = new PC, 2 = reuse a PC (deletes all users, Sysprep + shut down).
+# Asks which scenario first: 1 = new PC, 2 = reuse a PC (Sysprep, then delete all users + shut down).
 # Safe to rerun: anything already installed is skipped.
 # See README.md for details and CHANGELOG.md for version history.
 
-$version = '2.0.0'
+$version = '2.2.0'
 
 # --- Settings ---
-$repo        = 'https://raw.githubusercontent.com/<user>/<repo>/main'
-$apps        = 'Google.Chrome', 'TrackerSoftware.PDF-XChangeEditor', 'VideoLAN.VLC', '7zip.7zip'
-$printerName = 'KONICA MINOLTA bizhub C308 PCL (192.168.0.50) UPD'
-$printerIP   = '192.168.0.50'
-$driverName  = 'KONICA MINOLTA Universal PCL'   # must match the model name inside the driver's .inf
-$driverZip   = "$repo/drivers/KONICA_MINOLTA_Universal_PCL.zip"
+$apps = 'Google.Chrome', 'TrackerSoftware.PDF-XChangeEditor', 'VideoLAN.VLC', '7zip.7zip'
 
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')) {
     throw 'Run this from an Administrator terminal.'
@@ -32,8 +27,23 @@ function Get-AccountsToRemove {
         Users    = @(Get-LocalUser | Where-Object { $_.SID.Value -notmatch '-50[0134]$' -and $_.Name -ne 'lapsadmin' })
         Profiles = @(Get-CimInstance Win32_UserProfile | Where-Object {
                         -not $_.Special -and $_.SID -match '^S-1-(5-21|12-1)-' -and   # local, domain and Entra users
-                        $_.SID -ne $lapsSid -and (Split-Path $_.LocalPath -Leaf) -ne 'lapsadmin' })
+                        $_.SID -ne $lapsSid -and $_.LocalPath -notmatch '\\lapsadmin$' })
     }
+}
+
+# Things that make Sysprep fail until the PC has restarted.
+function Get-SysprepBlockers {
+    $wu = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion'
+    if (Test-Path "$wu\Component Based Servicing\RebootPending")  { 'Windows updates are installed and waiting for a restart.' }
+    if (Test-Path "$wu\WindowsUpdate\Auto Update\RebootRequired") { 'Windows Update is waiting for a restart.' }
+}
+
+# Stops before anything is deleted and offers to restart.
+function Stop-ForRestart($reasons) {
+    Write-Warning 'This PC needs a restart before Sysprep can run:'
+    $reasons | ForEach-Object { Write-Host "  - $_" }
+    Write-Host 'No users have been deleted. Restart, reconnect, and run the script again (choose 2).' -ForegroundColor Yellow
+    if ((Read-Host 'Restart now? Type yes to restart, or no to stop [no]').Trim() -in 'yes', 'y') { Restart-Computer -Force }
 }
 
 # --- Choose scenario ---
@@ -41,9 +51,9 @@ Write-Host "Initial setup v$version" -ForegroundColor Cyan
 Write-Host @'
 
 Which setup is this?
-  1. New PC    - install apps, Microsoft 365 and the printer
-  2. Reuse PC  - install/update apps, add the printer if missing,
-                 delete ALL users, then Sysprep (OOBE) and shut down
+  1. New PC    - install apps and Microsoft 365
+  2. Reuse PC  - install/update apps, Sysprep (OOBE),
+                 then delete ALL users and shut down
 '@
 do { $choice = (Read-Host 'Type 1 or 2').Trim() } until ($choice -in '1', '2')
 $reuse = $choice -eq '2'
@@ -52,9 +62,13 @@ if ($reuse) {
     $sysprep = "$env:SystemRoot\System32\Sysprep\sysprep.exe"
     if (-not (Test-Path $sysprep)) { throw "Sysprep not found at $sysprep." }
 
+    $blockers = @(Get-SysprepBlockers)
+    if ($blockers) { Stop-ForRestart $blockers; return }
+
     $me   = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $plan = Get-AccountsToRemove
-    Write-Host "`nAfter installing and updating, this will PERMANENTLY DELETE:" -ForegroundColor Yellow
+    Write-Host "`nAfter installing and updating, this runs Sysprep (OOBE, no generalize)." -ForegroundColor Yellow
+    Write-Host 'Only if Sysprep succeeds, it then PERMANENTLY DELETES:' -ForegroundColor Yellow
     Write-Host '  Local accounts:'
     if (-not $plan.Users) { Write-Host '    (none)' }
     $plan.Users | ForEach-Object {
@@ -63,17 +77,17 @@ if ($reuse) {
     Write-Host '  User profiles (all files in them):'
     if (-not $plan.Profiles) { Write-Host '    (none)' }
     $plan.Profiles | ForEach-Object { Write-Host "    $($_.LocalPath)" }
-    Write-Host '  ...then run Sysprep (OOBE, no generalize) and SHUT DOWN the PC.' -ForegroundColor Yellow
+    Write-Host '  ...and SHUTS DOWN the PC.' -ForegroundColor Yellow
 
     $answer = Read-Host "`nType yes to continue, or no to stop [no]"
     if ($answer.Trim() -notin 'yes', 'y') {
         Write-Host 'Stopped. Nothing was changed.'
         return
     }
-    Write-Host 'Confirmed. The rest runs without further questions.' -ForegroundColor Green
+    Write-Host 'Confirmed. The rest runs without further questions unless a restart is needed.' -ForegroundColor Green
 }
 
-$total = 1 + $apps.Count + 3 + $(if ($reuse) { 2 } else { 0 })   # winget, apps, M365, printer, LAPS (+ users, Sysprep)
+$total = 1 + $apps.Count + 2 + $(if ($reuse) { 2 } else { 0 })   # winget, apps, M365, LAPS (+ Sysprep, users)
 $n     = 0
 
 # --- winget (App Installer) ---
@@ -92,6 +106,8 @@ if (Get-Command winget -ErrorAction SilentlyContinue) {
             Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force | Out-Null
             Install-Module -Name Microsoft.WinGet.Client -Repository PSGallery -Force -AllowClobber
             Repair-WinGetPackageManager -AllUsers -Latest -Force }
+        # -AllUsers provisions it for new users; register it for this user too.
+        Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe -ErrorAction SilentlyContinue
     }
     # Pick up the winget alias in this session.
     $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -107,6 +123,7 @@ foreach ($id in $apps) {
     winget list -e --id $id --accept-source-agreements | Out-Null
     if ($LASTEXITCODE -ne 0) {
         winget install -e --id $id --scope machine --silent --accept-package-agreements --accept-source-agreements
+        if ($LASTEXITCODE -ne 0) { Write-Warning "Install failed (winget exit code $LASTEXITCODE)." }
     } elseif (-not $reuse) {
         Write-Host 'Already installed - skipping.'
     } else {
@@ -147,36 +164,6 @@ if ($c2r.ProductReleaseIds -match 'O365BusinessRetail') {
     Start-Process "$odt\setup.exe" '/configure config.xml' -WorkingDirectory $odt -Wait
 }
 
-# --- Printer: KONICA MINOLTA Universal PCL on a Standard TCP/IP port (RAW 9100, SNMP public/1) ---
-$n++; Show-Step $n "Adding printer $printerName"
-$ipPorts  = @(Get-PrinterPort | Where-Object { $_.PrinterHostAddress -eq $printerIP } | ForEach-Object Name)
-$existing = Get-Printer | Where-Object { $_.Name -eq $printerName -or $_.PortName -in $ipPorts }
-if ($existing) {
-    Write-Host "Already installed ($($existing[0].Name)) - skipping."
-} else {
-    try {
-        if (-not (Get-PrinterDriver -Name $driverName -ErrorAction SilentlyContinue)) {
-            Write-Host 'Downloading and installing the driver...'
-            $drv = "$env:TEMP\km_upd"
-            Remove-Item $drv -Recurse -Force -ErrorAction SilentlyContinue
-            New-Item -ItemType Directory -Force $drv | Out-Null
-            & { $ProgressPreference = 'SilentlyContinue'
-                Invoke-WebRequest $driverZip -OutFile "$drv.zip"
-                Expand-Archive "$drv.zip" $drv -Force }
-            pnputil /add-driver "$drv\*.inf" /subdirs /install | Out-Null
-            Add-PrinterDriver -Name $driverName -ErrorAction Stop
-        }
-        $portName = "IP_$printerIP"
-        if (-not (Get-PrinterPort -Name $portName -ErrorAction SilentlyContinue)) {
-            Add-PrinterPort -Name $portName -PrinterHostAddress $printerIP -PortNumber 9100 -SNMP 1 -SNMPCommunity 'public' -ErrorAction Stop
-        }
-        Add-Printer -Name $printerName -DriverName $driverName -PortName $portName -ErrorAction Stop
-        Write-Host 'Printer added.'
-    } catch {
-        Write-Warning "Printer not added: $($_.Exception.Message)"
-    }
-}
-
 # --- Windows LAPS backed up to Microsoft Entra ID ---
 $n++; Show-Step $n 'Configuring Windows LAPS'
 if ((dsregcmd /status | Out-String) -notmatch 'AzureAdJoined\s*:\s*YES') {
@@ -186,7 +173,7 @@ if ((dsregcmd /status | Out-String) -notmatch 'AzureAdJoined\s*:\s*YES') {
 } else {
     # Windows creates and manages a local admin "lapsadmin"; its password is backed up to Entra ID.
     $laps = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\LAPS'
-    New-Item $laps -Force | Out-Null
+    if (-not (Test-Path $laps)) { New-Item $laps -Force | Out-Null }   # -Force on an existing key wipes its values
     @{
         BackupDirectory                          = 1   # Microsoft Entra ID
         AutomaticAccountManagementEnabled        = 1
@@ -204,7 +191,7 @@ if ((dsregcmd /status | Out-String) -notmatch 'AzureAdJoined\s*:\s*YES') {
     }
     # Hide lapsadmin from the sign-in screen (still usable via "Other user" / .\lapsadmin).
     $hide = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
-    New-Item $hide -Force | Out-Null
+    if (-not (Test-Path $hide)) { New-Item $hide -Force | Out-Null }   # keeps other hidden accounts hidden
     New-ItemProperty $hide -Name 'lapsadmin' -Value 0 -PropertyType DWord -Force | Out-Null
     Invoke-LapsPolicyProcessing
     Write-Host 'LAPS enabled. Retrieve the password in Entra admin center > Devices > Local administrator password recovery.'
@@ -216,7 +203,35 @@ if (-not $reuse) {
     return
 }
 
-# --- Reuse PC: delete all users ---
+# --- Reuse PC: make sure Sysprep can run BEFORE deleting anyone ---
+# Stop Windows Update so it can't start new servicing (and claim reserved storage) before Sysprep.
+Stop-Service wuauserv, UsoSvc -Force -ErrorAction SilentlyContinue
+$blockers = @(Get-SysprepBlockers)
+if ($blockers) { Stop-ForRestart $blockers; return }
+# Fixes Sysprep error 0x800F0975 "Audit mode cannot be turned on if reserved storage is in use".
+$rm = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\ReserveManager'
+if ((Get-ItemProperty $rm -ErrorAction SilentlyContinue).ActiveScenario) {
+    Set-ItemProperty $rm -Name ActiveScenario -Value 0 -Type DWord
+    Write-Host 'Cleared the Windows reserved-storage flag so Sysprep can run.'
+}
+
+# --- Reuse PC: Sysprep to OOBE (no generalize), but don't shut down yet ---
+# /quit instead of /shutdown: if Sysprep fails, we stop here and no accounts are deleted.
+$n++; Show-Step $n 'Running Sysprep (OOBE)'
+$tag = "$env:SystemRoot\System32\Sysprep\Sysprep_succeeded.tag"
+Remove-Item $tag -Force -ErrorAction SilentlyContinue   # so an old tag can't fake a success
+Start-Process $sysprep -ArgumentList '/oobe', '/quit' -Wait
+if (-not (Test-Path $tag)) {
+    Write-Progress -Activity 'Initial setup' -Completed
+    Write-Warning 'Sysprep FAILED. No user accounts were deleted.'
+    Write-Host 'Last errors from C:\Windows\System32\Sysprep\Panther\setuperr.log:'
+    Get-Content "$env:SystemRoot\System32\Sysprep\Panther\setuperr.log" -Tail 10 -ErrorAction SilentlyContinue
+    Write-Host "`nFix the error above (restarting often helps), then run the script again and choose 2." -ForegroundColor Yellow
+    return
+}
+Write-Host 'Sysprep succeeded. The PC will start at the Windows setup screens next time.'
+
+# --- Reuse PC: delete all users (only reached if Sysprep succeeded) ---
 $n++; Show-Step $n 'Deleting user accounts and profiles'
 $plan     = Get-AccountsToRemove
 $deferred = @()
@@ -227,23 +242,25 @@ foreach ($p in $plan.Profiles) {
     try   { Remove-CimInstance $p -ErrorAction Stop; Write-Host "  Deleted profile $($p.LocalPath)" }
     catch { $deferred += $p.SID; Write-Host "  $($p.LocalPath) couldn't be deleted now - retried on next start-up." }
 }
+$userErrors = 0
 foreach ($u in $plan.Users) {
     # Works even for the signed-in account; the current session keeps running until shutdown.
     try   { Remove-LocalUser -SID $u.SID -ErrorAction Stop; Write-Host "  Deleted account $($u.Name)" }
-    catch { Write-Warning "Couldn't delete account $($u.Name): $($_.Exception.Message)" }
+    catch { $userErrors++; Write-Warning "Couldn't delete account $($u.Name): $($_.Exception.Message)" }
 }
 if ($deferred) {
     # One-time SYSTEM task: removes the in-use profiles at next start-up, then deletes itself.
     $dir = "$env:ProgramData\SetupProfileCleanup"
     New-Item -ItemType Directory -Force $dir | Out-Null
-    @'
+    $cleanup = @'
 $sids = @(__SIDS__)
 Get-CimInstance Win32_UserProfile | Where-Object { $sids -contains $_.SID } | Remove-CimInstance -ErrorAction SilentlyContinue
 if (-not (Get-CimInstance Win32_UserProfile | Where-Object { $sids -contains $_.SID })) {
     Unregister-ScheduledTask -TaskName 'SetupProfileCleanup' -Confirm:$false
     Remove-Item '__DIR__' -Recurse -Force
 }
-'@.Replace('__SIDS__', (($deferred | ForEach-Object { "'$_'" }) -join ',')).Replace('__DIR__', $dir) |
+'@
+    $cleanup.Replace('__SIDS__', (($deferred | ForEach-Object { "'$_'" }) -join ',')).Replace('__DIR__', $dir) |
         Set-Content "$dir\cleanup.ps1"
     Register-ScheduledTask -TaskName 'SetupProfileCleanup' -User 'SYSTEM' -RunLevel Highest -Force `
         -Trigger (New-ScheduledTaskTrigger -AtStartup) `
@@ -251,9 +268,13 @@ if (-not (Get-CimInstance Win32_UserProfile | Where-Object { $sids -contains $_.
         Out-Null
 }
 
-# --- Reuse PC: Sysprep to OOBE (no generalize) and shut down ---
-$n++; Show-Step $n 'Running Sysprep (OOBE) - the PC will shut down'
+# --- Reuse PC: shut down ---
 Write-Progress -Activity 'Initial setup' -Completed
-Start-Process $sysprep -ArgumentList '/oobe', '/shutdown'
-Write-Host "`nSysprep started. The PC shuts down when it finishes and your remote session will disconnect." -ForegroundColor Green
-Write-Host 'If it fails, see C:\Windows\System32\Sysprep\Panther\setupact.log'
+if ($userErrors) {
+    # Sysprep is already done, so the PC still starts at the setup screens; leave it on so you can check.
+    Write-Warning "$userErrors account(s) couldn't be deleted (see above). The PC was NOT shut down."
+    Write-Host 'Delete them in Computer Management > Local Users and Groups, then run:  Stop-Computer -Force' -ForegroundColor Yellow
+    return
+}
+Write-Host "`n[100%] Done. Shutting down - your remote session will disconnect." -ForegroundColor Green
+Stop-Computer -Force
